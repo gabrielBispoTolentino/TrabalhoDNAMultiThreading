@@ -8,7 +8,7 @@ Implementações (todas produzem **exatamente** o mesmo resultado que a sequenci
 
 | # | Versão | Classe | Ideia |
 |---|--------|--------|-------|
-| 1 | Cliente/servidor | `dna.net.MotifServer`, `dna.net.MotifClient` | O cliente envia o FASTA e os padrões por socket; recebe, para cada padrão, posições + divergências |
+| 1 | Cliente/servidor (RMI + TCP) | `dna.net.MotifServer`, `dna.net.MotifClient` | A tarefa e os padrões são submetidos por Java RMI; o FASTA e os resultados passam por socket TCP; o servidor tem uma fila FIFO |
 | 2 | Sequencial | `dna.core.SequentialSearch` | Referência para validar as outras |
 | 3a | Threads — blocos | `dna.threads.BlockThreadSearch` | A sequência é dividida em T blocos de posições iniciais |
 | 3b | Threads — padrões | `dna.threads.PatternThreadSearch` | Os padrões são divididos pelas T threads; cada uma percorre a sequência toda |
@@ -26,9 +26,10 @@ src/dna/
   threads/             versões com threads (blocos e padrões)
   mpj/                 versão MPJ Express
   gpu/                 versão OpenCL (kernel em motif_search.cl)
-  net/                 servidor e cliente
+  net/                 servidor, cliente, interface RMI (MotifService) e estado da tarefa (TaskStatus)
 lib/jocl-2.0.5.jar     bindings OpenCL para Java (só para a GPU)
-build.sh  run.sh  run-mpj.sh
+build.sh  run.sh  run-mpj.sh   (Linux)
+build.ps1              (Windows)
 ```
 
 ## Requisitos e compilação
@@ -46,31 +47,47 @@ export MPJ_HOME=~/Dependencias/mpj-v0_44
 
 `run.sh` e `run-mpj.sh` usam `-Xmx2g` por omissão (altere com `JAVA_OPTS=...` ou `MPJ_JVM_OPTS=...`). Com 500 MB de sequência bastam 1 GB de heap para sequencial/threads/GPU e 1,5 GB para MPJ com 4 processos (medido), por isso corre numa máquina com 4 GB de RAM.
 
+### Compilar no Windows
+
+É preciso um **JDK 17 ou superior**. Na pasta do projeto, no Prompt de Comando (cmd):
+
+```bat
+set "MPJ_HOME=C:\mpj-v0_44"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+No PowerShell, a primeira linha é `$env:MPJ_HOME = "C:\mpj-v0_44"`.
+
+O resultado é `dist\TrabalhoDNA.jar`. A linha do `MPJ_HOME` é opcional (sem ela o jar não inclui o comando
+`mpj`). O MPJ Express (`mpj-v0_44.zip`) está em <https://sourceforge.net/projects/mpjexpress/files/releases/>;
+`MPJ_HOME` tem de apontar para a pasta que contém `lib\mpj.jar`.
+
 ## Jar único (Windows / Linux, sem instalar nada além do Java)
 
-`./build.sh` gera também `dist/TrabalhoDNA.jar` (~1 MB), que inclui:
+`./build.sh` (Linux) e `build.ps1` (Windows) geram `dist/TrabalhoDNA.jar` (~1 MB), que inclui:
 
 * todas as classes do projeto e o kernel OpenCL;
 * JOCL com as bibliotecas nativas para Windows e Linux (x86_64);
 * MPJ Express 0.44 (modo multicore), arrancado por `dna.mpj.MpjLauncher`: **não é preciso instalar
   o MPJ, definir `MPJ_HOME` nem usar o `mpjrun`**.
 
-Só é preciso **Java 17 ou superior** (`java -version`). Os comandos são iguais em Windows e Linux:
+Para correr o jar só é preciso **Java 17 ou superior** (`java -version`). Os comandos são iguais em Windows e Linux:
 
 ```bash
 java -Xmx2g -jar TrabalhoDNA.jar selftest
 java -Xmx2g -jar TrabalhoDNA.jar generate dados.fa padroes.txt --size-mb 500 --seed 42
-java -Xmx2g -jar TrabalhoDNA.jar bench dados.fa padroes.txt --threads 1,2,4 --gpu
+java -Xmx2g -jar TrabalhoDNA.jar bench dados.fa padroes.txt --threads "1,2,4" --gpu
 java -Xmx2g -jar TrabalhoDNA.jar search blocks dados.fa padroes.txt --threads 4 --verify
 java -Xmx2g -jar TrabalhoDNA.jar mpj 4 dados.fa padroes.txt 2 res_mpj.txt --verify
-java -Xmx2g -jar TrabalhoDNA.jar server --port 5000
-java -Xmx2g -jar TrabalhoDNA.jar client blocks dados.fa padroes.txt --host localhost --port 5000
+java -Xmx2g -jar TrabalhoDNA.jar server
+java -Xmx2g -jar TrabalhoDNA.jar client blocks dados.fa padroes.txt --host localhost
 ```
 
 Notas:
 * `-Xmx2g` chega para 500 MB (medido: mínimo 1 GB para sequencial/threads/GPU e 1,5 GB para MPJ com 4 processos).
   Sem `-Xmx`, o Java usa 1/4 da RAM, o que pode não chegar numa máquina com 4 GB.
 * Sem driver OpenCL, a GPU mostra "GPU indisponível" e tudo o resto funciona normalmente.
+* No PowerShell, as listas têm de ir entre aspas (`--threads "1,2,4"`).
 * No Windows, se os acentos aparecerem trocados na consola, corra `chcp 65001` antes.
 * Como funciona o MPJ embutido: cada processo MPI é uma thread num `ThreadGroup` `SMPDevProcess` com o seu
   próprio `ClassLoader` para `mpi.*`/`mpjdev.*` (o MPI guarda estado em campos estáticos), tal como o
@@ -119,13 +136,42 @@ $MPJ_HOME/bin/mpjrun.sh -np 8 -dev niodev -machinesfile machines -cp build/class
 ### Cliente / servidor
 
 ```bash
-./run.sh server --port 5000                                   # terminal 1
+./run.sh server                                               # terminal 1
 ./run.sh client blocks data/chr500.fa data/padroes.txt \
-         --host localhost --port 5000 --threads 8 --out resultado.txt   # terminal 2
+         --host localhost --threads 8 --out resultado.txt     # terminal 2
 ```
 
-O cliente envia o ficheiro FASTA (bytes) e a lista de padrões; o servidor (uma thread por
-cliente) executa o método pedido (`seq`, `blocks`, `patterns`, `gpu`) e devolve as ocorrências.
+| Opção | Onde | Por omissão | Significado |
+|---|---|---|---|
+| `--rmi-port` | servidor e cliente | 1099 | porta do registo RMI |
+| `--port` | só servidor | 5000 | porta TCP dos dados (o cliente obtém-na por RMI) |
+| `--max-concurrent` | só servidor | 2 | tarefas recebidas e executadas ao mesmo tempo |
+| `--host` | só cliente | `localhost` | endereço do servidor |
+| `--threads`, `--div`, `--out` | só cliente | nº de núcleos, 2, `resultado.txt` | parâmetros da busca e ficheiro de saída |
+
+O método pode ser `seq`, `blocks`, `patterns` ou `gpu`.
+
+**Como funciona**
+
+1. O cliente submete por RMI (`submitTask`) o método, os parâmetros, os padrões e o tamanho do FASTA, e recebe um `taskId`.
+2. Liga-se à porta TCP, envia o `taskId` e espera na fila (FIFO).
+3. Quando há vaga, o servidor envia `SEND`; só então o cliente transfere o FASTA.
+4. O servidor executa a busca e devolve as ocorrências pelo mesmo socket. O cliente confirma o estado final por RMI (`getStatus`).
+
+Estados de uma tarefa: `AWAITING_DATA`, `QUEUED`, `RECEIVING`, `RUNNING`, `DONE`, `ERROR`.
+
+**Memória e falhas**
+
+* Quem está na fila não ocupa memória com o FASTA: há no máximo `--max-concurrent` sequências carregadas.
+  Medido: 4 clientes com 500 MB, 2 vagas e `-Xmx2g` no servidor, todos concluídos.
+* Se a memória não chegar, o cliente recebe a mensagem de erro (aumentar `-Xmx` ou reduzir `--max-concurrent`).
+* Um cliente que fique 60 s sem enviar dados durante a transferência é descartado e liberta a vaga.
+* Cliente e servidor têm de ser da mesma versão.
+
+**Entre computadores diferentes** (ainda não testado): arrancar o servidor com
+`java -Djava.rmi.server.hostname=IP_DO_SERVIDOR -Xmx2g -jar TrabalhoDNA.jar server` e usar `--host IP_DO_SERVIDOR`
+no cliente. A firewall tem de permitir a porta RMI (1099), a porta TCP (5000) e a porta do objeto remoto, que é
+escolhida ao acaso (o mais simples é autorizar o `java`).
 
 ### Formato do resultado
 
@@ -313,7 +359,10 @@ depois um acelerador e por fim o CPU.
 ## Limitações
 
 * O tamanho máximo da sequência é ~2 GB (limite de um array Java). Para mais, seria preciso dividir a leitura.
-* O protocolo cliente/servidor guarda o FASTA recebido em memória no servidor. Não tem autenticação.
+* O servidor guarda em memória o FASTA de cada tarefa em curso (até `--max-concurrent` ao mesmo tempo). Não há autenticação.
+* Não arrancar um segundo servidor nas mesmas portas: substitui o registo RMI do primeiro antes de falhar na porta TCP,
+  e fica bloqueado. É preciso fechar os dois e voltar a arrancar um.
+* A ajuda da linha de comandos ainda não mostra `--rmi-port` nem `--max-concurrent`, e indica um `--port` no cliente que é ignorado.
 * O kernel GPU usa a comparação letra-a-letra. Uma versão bit-paralela (2 bits/base + `popcount`, como no CPU)
   deveria ser bastante mais rápida, mas não foi implementada.
 * Na GPU, posições e padrões de cada ocorrência são devolvidos em `int` (trechos de ≤ 64 M posições), por isso
