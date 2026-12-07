@@ -21,6 +21,14 @@ import java.rmi.registry.Registry;
  */
 public final class MotifClient {
 
+    /** Mostra as mensagens de andamento e devolve a primeira marca que não seja "STATUS". */
+    private static String readStatus(DataInputStream in) throws IOException {
+        String tag;
+        while ((tag = in.readUTF()).equals("STATUS"))
+            System.out.println("[ANDAMENTO] " + in.readUTF());
+        return tag;
+    }
+
     public static SearchResult request(String host, int rmiPort, String method, int threads, int maxMis,
             String fastaPath, String patternsPath) throws Exception {
         byte[][] patterns = PatternReader.read(patternsPath);
@@ -35,7 +43,7 @@ public final class MotifClient {
         MotifService service = (MotifService) registry.lookup(MotifService.SERVICE_NAME);
         String taskId = service.submitTask(method, threads, maxMis, patStrings, fastaSize);
         int tcpPort = service.getDataPort();
-        System.out.printf("[RMI] Tarefa submetida: %s (enviando FASTA para TCP %s:%d)%n", taskId, host, tcpPort);
+        System.out.printf("[RMI] Tarefa submetida: %s (conectando em TCP %s:%d)%n", taskId, host, tcpPort);
 
         // 2. Transferência do FASTA e acompanhamento via Socket TCP
         try (Socket s = new Socket(host, tcpPort);
@@ -43,21 +51,20 @@ public final class MotifClient {
                 DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 1 << 20))) {
 
             out.writeUTF(taskId);
+            out.flush();
+
+            // espera na fila: o servidor envia "SEND" quando houver vaga
+            String tag = readStatus(in);
+            if (!tag.equals("SEND"))
+                throw new IOException("Servidor: " + tag);
+
             try (InputStream f = new FileInputStream(fastaPath)) {
                 f.transferTo(out);
             }
             out.flush();
             System.out.printf("[TCP] Enviados %,d bytes de FASTA. Aguardando servidor...%n", fastaSize);
 
-            String tag;
-            while (true) {
-                tag = in.readUTF();
-                if (tag.equals("STATUS")) {
-                    System.out.println("[ANDAMENTO] " + in.readUTF());
-                } else {
-                    break;
-                }
-            }
+            tag = readStatus(in);
             if (!tag.equals("OK"))
                 throw new IOException("Servidor: " + tag);
 

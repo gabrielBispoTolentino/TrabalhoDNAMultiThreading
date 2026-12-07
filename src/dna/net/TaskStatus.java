@@ -9,7 +9,7 @@ public final class TaskStatus implements Serializable {
     private static final long serialVersionUID = 1L;
 
     public final String taskId;
-    public final String state; // AWAITING_DATA, QUEUED, RUNNING, DONE, ERROR
+    public final String state; // AWAITING_DATA, QUEUED, RECEIVING, RUNNING, DONE, ERROR
     public final String detail;
     public final long elapsedNanos;
     public final long totalMatches;

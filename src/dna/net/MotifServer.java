@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class MotifServer implements MotifService {
 
+    private static final int UPLOAD_TIMEOUT_MS = 60_000;
+
     private final int tcpPort;
     private final int maxConcurrent;
     private final AtomicInteger seqId = new AtomicInteger(0);
@@ -115,15 +117,7 @@ public final class MotifServer implements MotifService {
                 return;
             }
 
-            // 1. Recebe o FASTA grande via TCP sem fechar o socket
-            byte[] seq = FastaReader.read(new LimitedInputStream(in, task.fastaSize));
-            System.out.printf("[%s | %s] FASTA recebido (%,d bases). Enfileirando...%n", taskId, who, seq.length);
-
-            // 2. Enfileira no pool limitado (sem risco de deadlock: worker nunca espera a
-            // thread de I/O)
-            CountDownLatch startedLatch = new CountDownLatch(1);
-            CompletableFuture<SearchResult> future = new CompletableFuture<>();
-
+            // 1. Entra na fila ANTES de receber o FASTA: quem espera não ocupa memória
             String queueMsg = String.format("Na fila (em execução: %d/%d, aguardando: %d)",
                     workerPool.getActiveCount(), maxConcurrent, workerPool.getQueue().size());
             task.update("QUEUED", queueMsg);
@@ -131,37 +125,21 @@ public final class MotifServer implements MotifService {
             out.writeUTF(task.state + " - " + queueMsg);
             out.flush();
 
-            workerPool.submit(() -> {
-                try {
-                    String runMsg = String.format("Executando %s (ativos: %d/%d)",
-                            task.method, workerPool.getActiveCount(), maxConcurrent);
-                    task.update("RUNNING", runMsg);
-                    System.out.printf("[%s] %s%n", taskId, runMsg);
-                    startedLatch.countDown();
+            // 2. Quando há vaga, o worker pede o FASTA, recebe-o e faz a busca
+            Future<SearchResult> future = workerPool.submit(() -> receiveAndSearch(task, s, in, out, who));
 
-                    SearchResult r = Methods.run(task.method, seq, task.patterns, task.maxMis, task.threads);
-                    task.finish(r);
-                    future.complete(r);
-                } catch (Throwable t) {
-                    startedLatch.countDown();
-                    task.fail(t.getMessage() != null ? t.getMessage() : t.toString());
-                    future.completeExceptionally(t);
-                }
-            });
-
-            // 3. Avisa o cliente assim que a tarefa sair da fila e começar a rodar
-            startedLatch.await();
-            out.writeUTF("STATUS");
-            out.writeUTF(task.state + " - " + task.detail);
-            out.flush();
-
-            // 4. Aguarda o resultado e devolve via TCP
+            // 3. Aguarda o resultado e devolve via TCP
             SearchResult r;
             try {
                 r = future.get();
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause();
-                out.writeUTF("ERR " + (cause != null ? cause.getMessage() : e.getMessage()));
+                String msg = cause instanceof OutOfMemoryError
+                        ? "memória insuficiente no servidor (aumente -Xmx ou reduza --max-concurrent)"
+                        : cause.getMessage() != null ? cause.getMessage() : cause.toString();
+                task.fail(msg);
+                System.err.printf("[%s | %s] Falhou: %s%n", taskId, who, msg);
+                out.writeUTF("ERR " + msg);
                 out.flush();
                 return;
             }
@@ -185,6 +163,42 @@ public final class MotifServer implements MotifService {
 
         } catch (Exception e) {
             System.err.println("[" + who + "] erro TCP: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Executado por um worker. O FASTA só existe em memória dentro deste método, por
+     * isso há no máximo {@code maxConcurrent} sequências carregadas ao mesmo tempo.
+     */
+    private SearchResult receiveAndSearch(TaskRecord task, Socket s, DataInputStream in, DataOutputStream out,
+            String who) throws Exception {
+        task.update("RECEIVING", "Recebendo o FASTA via TCP");
+        s.setSoTimeout(UPLOAD_TIMEOUT_MS); // um cliente parado não pode prender a vaga
+        out.writeUTF("SEND");
+        out.flush();
+
+        LimitedInputStream data = new LimitedInputStream(in, task.fastaSize);
+        try {
+            byte[] seq = FastaReader.read(data);
+            System.out.printf("[%s | %s] FASTA recebido (%,d bases).%n", task.taskId, who, seq.length);
+
+            String runMsg = String.format("Executando %s (ativos: %d/%d)",
+                    task.method, workerPool.getActiveCount(), maxConcurrent);
+            task.update("RUNNING", runMsg);
+            System.out.printf("[%s] %s%n", task.taskId, runMsg);
+            out.writeUTF("STATUS");
+            out.writeUTF(task.state + " - " + runMsg);
+            out.flush();
+
+            SearchResult r = Methods.run(task.method, seq, task.patterns, task.maxMis, task.threads);
+            task.finish(r);
+            return r;
+        } catch (Throwable t) {
+            // consome o resto do envio, para o cliente conseguir ler a mensagem de erro
+            // (se foi a própria ligação que falhou, não há o que consumir)
+            if (!(t instanceof IOException))
+                data.transferTo(OutputStream.nullOutputStream());
+            throw t;
         }
     }
 

@@ -16,8 +16,8 @@ public interface MotifService extends Remote {
             throws RemoteException;
 
     /**
-     * Consulta o andamento atual da tarefa (AWAITING_DATA, QUEUED, RUNNING, DONE,
-     * ERROR).
+     * Consulta o andamento atual da tarefa (AWAITING_DATA, QUEUED, RECEIVING, RUNNING,
+     * DONE, ERROR).
      */
     TaskStatus getStatus(String taskId) throws RemoteException;
 
