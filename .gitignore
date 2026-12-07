@@ -1,0 +1,5 @@
+build/
+data/*.fa
+res*.txt
+resultado.txt
+dist/
